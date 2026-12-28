@@ -1,31 +1,24 @@
-#!/usr/bin/env python3
-"""Батч image→3D (Batch MESH) через офіційний Hunyuan3D ComfyUI workflow.
+﻿#!/usr/bin/env python3
+"""Minimal image->3D (Batch MESH) via Hunyuan3D ComfyUI nodes.
 
-Перетворює UI-граф `hy3d_example_01.json` у API-граф за допомогою
-`/object_info`, завантажує REF-зображення через `/upload/image`, підставляє
-його в LoadImage і забирає GLB із виходу Hy3DExportMesh.
+Будує простий граф без залежностей від ComfyUI_essentials/rembg:
+LoadImage -> Hy3DModelLoader -> Hy3DGenerateMesh -> Hy3DVAEDecode
+-> Hy3DPostprocessMesh -> Hy3DExportMesh
 
-Запуск на інстансі gpu.ai (веб-консоль):
+Запуск (на gpu.ai):
   python scripts/gpu/run_meshes.py --manifest configs/gpu_batch.json \
       --refs . --out . --url http://127.0.0.1:8188
 """
 
 import argparse
 import base64
+import copy
 import json
 import os
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-
-WORKFLOW_URL = (
-    "https://raw.githubusercontent.com/kijai/"
-    "ComfyUI-Hunyuan3DWrapper/main/example_workflows/hy3d_example_01.json"
-)
-
-WIDGET_SCALARS = {"INT", "FLOAT", "STRING", "BOOLEAN"}
 
 
 class Comfy:
@@ -44,7 +37,7 @@ class Comfy:
     def post_json(self, path: str, payload: dict):
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(self.url + path, data=data, headers=self.headers, method="POST")
-        with urllib.request.urlopen(req, timeout=180) as r:
+        with urllib.request.urlopen(req, timeout=300) as r:
             return json.loads(r.read().decode("utf-8"))
 
     def upload_image(self, path: Path) -> str:
@@ -61,72 +54,81 @@ class Comfy:
         with urllib.request.urlopen(req, timeout=120) as r:
             return json.loads(r.read().decode("utf-8"))["name"]
 
-    def wait_result(self, prompt_id: str, timeout: int = 900):
+    def wait_result(self, prompt_id: str, timeout: int = 1200):
         t0 = time.time()
         while time.time() - t0 < timeout:
             hist = json.loads(self.get_bytes(f"/history/{prompt_id}").decode("utf-8"))
             if prompt_id in hist:
                 return hist[prompt_id]
-            time.sleep(3)
+            time.sleep(5)
         raise TimeoutError(f"prompt {prompt_id} не завершився за {timeout} с")
 
 
-def is_widget_input(spec) -> bool:
-    if not isinstance(spec, list) or not spec:
-        return False
-    first = spec[0]
-    if isinstance(first, list):  # combo / список варіантів
-        return True
-    if isinstance(first, str):
-        return first in WIDGET_SCALARS
-    return False
+def build_graph(image_name: str, model_name: str, filename_prefix: str) -> dict:
+    # Minimal graph based on installed Hunyuan3DWrapper node schemas.
+    return {
+        "1": {"class_type": "LoadImage", "inputs": {"image": image_name}},
+        "2": {"class_type": "Hy3DModelLoader", "inputs": {
+            "model": model_name,
+            "attention_mode": "sdpa",
+            "cublas_ops": False,
+        }},
+        "3": {"class_type": "Hy3DGenerateMesh", "inputs": {
+            "pipeline": ["2", 0],
+            "image": ["1", 0],
+            "guidance_scale": 5.5,
+            "steps": 30,
+            "seed": 42,
+            "scheduler": "FlowMatchEulerDiscreteScheduler",
+            "force_offload": True,
+        }},
+        "4": {"class_type": "Hy3DVAEDecode", "inputs": {
+            "vae": ["2", 1],
+            "latents": ["3", 0],
+            "box_v": 1.01,
+            "octree_resolution": 256,
+            "num_chunks": 2000,
+            "mc_level": 0.0,
+            "mc_algo": "mc",
+            "enable_flash_vdm": True,
+            "force_offload": True,
+        }},
+        "5": {"class_type": "Hy3DPostprocessMesh", "inputs": {
+            "trimesh": ["4", 0],
+            "remove_floaters": True,
+            "remove_degenerate_faces": True,
+            "reduce_faces": True,
+            "max_facenum": 40000,
+            "smooth_normals": False,
+        }},
+        "6": {"class_type": "Hy3DExportMesh", "inputs": {
+            "trimesh": ["5", 0],
+            "filename_prefix": filename_prefix,
+            "file_format": "glb",
+            "save_file": True,
+        }},
+    }
 
 
-def ui_to_api(wf: dict, object_info: dict) -> dict:
-    """Конвертація ComfyUI UI-графа (nodes/links) у flat API-граф /prompt."""
-    links = {link[0]: (link[1], link[2]) for link in wf.get("links", [])}
-    graph = {}
-    for node in wf["nodes"]:
-        if node.get("mode", 0) != 0:  # muted / bypassed
-            continue
-        ct = node["type"]
-        if ct not in object_info:
-            # UI-only nodes (Note/MarkdownNote) or missing custom nodes
-            continue
-        nid = str(node["id"])
-        inputs = {}
-        linked = set()
-        for inp in node.get("inputs", []):
-            lid = inp.get("link")
-            if lid is not None and lid in links:
-                oid, oslot = links[lid]
-                inputs[inp["name"]] = [str(oid), oslot]
-                linked.add(inp["name"])
-
-        schema = object_info.get(ct, {}).get("input", {})
-        widget_names = []
-        for section in ("required", "optional"):
-            for name, spec in schema.get(section, {}).items():
-                if name == "control_after_generate" or name in linked:
-                    continue
-                if is_widget_input(spec):
-                    widget_names.append(name)
-        values = node.get("widgets_values", [])
-        for name, val in zip(widget_names, values):
-            inputs[name] = val
-        graph[nid] = {"class_type": ct, "inputs": inputs}
-    return graph
+def pick_model_name(object_info: dict) -> str:
+    names = object_info.get("Hy3DModelLoader", {}).get("input", {}).get("required", {}).get("model", [[]])[0]
+    if isinstance(names, list) and names:
+        # prefer the non-fp16? no, prefer what exists; we downloaded fp16
+        for n in names:
+            if "fp16" in n:
+                return n
+        return names[0]
+    return "hunyuan3d-dit-v2-0-fp16.safetensors"
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--manifest", default="configs/gpu_batch.json")
-    ap.add_argument("--refs", default=".", help="корінь із assets/generated/refs")
-    ap.add_argument("--out", default=".", help="корінь для assets/generated/raw")
+    ap.add_argument("--refs", default=".", help="Корінь, де лежить assets/generated/refs")
+    ap.add_argument("--out", default=".", help="Корінь для assets/generated/raw")
     ap.add_argument("--url", default="http://127.0.0.1:8188")
     ap.add_argument("--user", default=None)
     ap.add_argument("--password", default=None)
-    ap.add_argument("--workflow", default=None, help="локальний hy3d_example_01.json (інакше завантажиться)")
     ap.add_argument("--only", default="")
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args()
@@ -139,23 +141,12 @@ def main():
     if only:
         parts = [p for p in parts if p["id"] in only]
     if args.limit:
-        parts = parts[:args.limit]
-
-    if args.workflow:
-        wf = json.loads(Path(args.workflow).read_text(encoding="utf-8"))
-    else:
-        cache = Path(__file__).with_name("hy3d_example_01.json")
-        if not cache.exists():
-            print("Завантажую офіційний workflow Hunyuan3D...", flush=True)
-            cache.write_bytes(urllib.request.urlopen(WORKFLOW_URL, timeout=60).read())
-        wf = json.loads(cache.read_text(encoding="utf-8"))
+        parts = parts[: args.limit]
 
     comfy = Comfy(args.url, args.user, args.password)
     object_info = json.loads(comfy.get_bytes("/object_info").decode("utf-8"))
-    template = ui_to_api(wf, object_info)
-    load_nodes = [nid for nid, n in template.items() if n["class_type"] == "LoadImage"]
-    if not load_nodes:
-        raise RuntimeError("У workflow немає LoadImage")
+    model_name = pick_model_name(object_info)
+    print(f"MODEL: {model_name}", flush=True)
 
     out_dir = Path(args.out) / mesh_stage["output_dir"]
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -168,17 +159,15 @@ def main():
             continue
         ref = Path(args.refs) / ref_stage["output_dir"] / pid_name / "three_quarter.png"
         if not ref.exists():
-            print(f"MISSING REF: {ref} — пропускаю", flush=True)
+            print(f"MISSING REF: {ref} - пропускаю", flush=True)
             continue
 
-        import copy
-        graph = copy.deepcopy(template)
         uploaded = comfy.upload_image(ref)
-        for nid in load_nodes:
-            graph[nid]["inputs"]["image"] = uploaded
+        graph = build_graph(uploaded, model_name, f"3D/{pid_name}")
         print(f"GEN [{idx + 1}/{len(parts)}] {pid_name} <- {uploaded}", flush=True)
         resp = comfy.post_json("/prompt", {"prompt": graph})
-        hist = comfy.wait_result(resp["prompt_id"])
+        prompt_id = resp["prompt_id"]
+        hist = comfy.wait_result(prompt_id)
 
         glb_rel = None
         for node_out in hist.get("outputs", {}).values():
@@ -186,7 +175,8 @@ def main():
                 if isinstance(path, str) and path.lower().endswith(".glb"):
                     glb_rel = path.replace("\\", "/")
         if not glb_rel:
-            print(f"WARN {pid_name}: GLB не знайдено у виходах", flush=True)
+            # fallback: scan output dir listing logic not available; report
+            print(f"WARN {pid_name}: GLB не знайдено у виводі: {json.dumps(hist.get('outputs',{}))[:500]}", flush=True)
             continue
         sub, fname = os.path.split(glb_rel)
         q = f"/view?filename={urllib.parse.quote(fname)}&subfolder={urllib.parse.quote(sub)}&type=output"
