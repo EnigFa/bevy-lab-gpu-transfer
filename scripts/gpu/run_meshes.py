@@ -89,8 +89,11 @@ def ui_to_api(wf: dict, object_info: dict) -> dict:
     for node in wf["nodes"]:
         if node.get("mode", 0) != 0:  # muted / bypassed
             continue
-        nid = str(node["id"])
         ct = node["type"]
+        if ct not in object_info:
+            # UI-only nodes (Note/MarkdownNote) or missing custom nodes
+            continue
+        nid = str(node["id"])
         inputs = {}
         linked = set()
         for inp in node.get("inputs", []):
